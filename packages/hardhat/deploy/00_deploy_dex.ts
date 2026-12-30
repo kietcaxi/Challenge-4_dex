@@ -1,42 +1,73 @@
 import { parseEther } from "viem";
 import { artifacts, deployScript } from "../rocketh/deploy.js";
 
+// Local testing only: the burner wallet that receives 10 BAL to try the UI.
+const LOCAL_FRONTEND_ADDRESS = "0x4Dd04FD6e31236e08851053406B1f4C42a22C1ee";
+
 /**
- * Deploys "Balloons" and "DEX".
- *
- * On localhost, the deployer is a test account that is already funded.
- *
- * To deploy to a live network (e.g. `yarn deploy --network sepolia`), create a deployer account
- * with `yarn generate`, fund it, and check its balance with `yarn account`.
+ * Deploys "Balloons" and "DEX", then seeds the pool with initial liquidity.
  */
 export default deployScript(
-  async ({ deploy, execute, namedAccounts }) => {
-    const { deployer } = namedAccounts;
+  async env => {
+    const { deployer } = env.namedAccounts;
+    const chainId = Number(await env.network.provider.request({ method: "eth_chainId" }));
+    const isLocal = chainId === 31337;
 
-    const balloons = await deploy("Balloons", {
+    // Public RPC nodes can lag a few seconds behind the latest block
+    const waitForRpc = () => new Promise(resolve => setTimeout(resolve, isLocal ? 0 : 20_000));
+
+    const balloons = await env.deploy("Balloons", {
       account: deployer,
       artifact: artifacts.Balloons,
       args: [],
     });
 
-    const dex = await deploy("DEX", {
+    if (balloons.newlyDeployed) await waitForRpc();
+
+    const dex = await env.deploy("DEX", {
       account: deployer,
       artifact: artifacts.DEX,
       args: [balloons.address],
     });
 
-    // // CHECKPOINT 2: Replace with your front-end address to get 10 balloons on deploy.
-    // // Default is the Hardhat test account #1 — works out-of-the-box on local.
-    // const frontendAddress = "YOUR_FRONTEND_ADDRESS";
-    // await execute(balloons, { functionName: "transfer", args: [frontendAddress, parseEther("10")], account: deployer });
+    if (dex.newlyDeployed) await waitForRpc();
 
-    // // CHECKPOINT 3: Uncomment to init DEX on deploy:
-    // console.log("Approving DEX (" + dex.address + ") to take Balloons from main account...");
-    // await execute(balloons, { functionName: "approve", args: [dex.address, parseEther("100")], account: deployer });
-    // console.log("INIT exchange...");
-    // await execute(dex, { functionName: "init", args: [parseEther("5")], value: parseEther("5"), account: deployer });
+    // Safe to rerun: the pool is only seeded once
+    const totalLiquidity = await env.read(dex, { functionName: "totalLiquidity" });
+    if (totalLiquidity > 0n) {
+      console.log("DEX is already initialized, skipping init");
+      return;
+    }
+
+    if (isLocal) {
+      await env.execute(balloons, {
+        functionName: "transfer",
+        args: [LOCAL_FRONTEND_ADDRESS, parseEther("10")],
+        account: deployer,
+      });
+    }
+
+    // Testnet ETH is scarce, so seed the pool with less on live networks (same 1:1 ratio)
+    const initialAmount = parseEther(isLocal ? "5" : "0.003");
+    const allowance = await env.read(balloons, { functionName: "allowance", args: [deployer, dex.address] });
+    if (allowance < initialAmount) {
+      await env.execute(balloons, {
+        functionName: "approve",
+        args: [dex.address, initialAmount],
+        account: deployer,
+      });
+      await waitForRpc();
+    } else {
+      console.log("DEX is already approved, skipping approve");
+    }
+
+    await env.execute(dex, {
+      functionName: "init",
+      args: [initialAmount],
+      value: initialAmount,
+      account: deployer,
+    });
+    console.log("DEX initialized with", isLocal ? "5" : "0.003", "ETH and the same amount of BAL");
   },
-  // Tags are useful if you have multiple deploy files and only want to run one of them.
-  // e.g. yarn deploy --tags DEX
   { tags: ["Balloons", "DEX"] },
 );
